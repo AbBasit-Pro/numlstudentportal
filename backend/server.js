@@ -16,8 +16,9 @@ const MONGO_URI = process.env.MONGO_URI;
 app.use(cors());
 app.use(express.json());
 
-// MongoDB Atlas Connection
+// MongoDB Atlas Connection (reused across Vercel serverless invocations)
 let dbStatus = 'disconnected';
+let dbConnectPromise = null;
 
 const isConfiguredUri = (uri) =>
   Boolean(uri) &&
@@ -27,23 +28,36 @@ const isConfiguredUri = (uri) =>
   !uri.includes('<cluster>');
 
 async function connectDB() {
-  if (!isConfiguredUri(MONGO_URI)) {
-    dbStatus = 'not_configured';
-    console.log('[DB] MONGO_URI is not configured yet. Copy .env.example to .env and add your MongoDB Atlas URI.');
+  if (mongoose.connection.readyState === 1) {
+    dbStatus = 'connected';
     return;
   }
 
-  try {
-    dbStatus = 'connecting';
-    await mongoose.connect(MONGO_URI, {
-      serverSelectionTimeoutMS: 8000,
-    });
-    dbStatus = 'connected';
-    console.log('[DB] Connected to MongoDB Atlas successfully:', mongoose.connection.host);
-  } catch (error) {
-    dbStatus = 'error';
-    console.error('[DB] MongoDB Atlas connection failed:', error.message);
+  if (!isConfiguredUri(MONGO_URI)) {
+    dbStatus = 'not_configured';
+    console.log('[DB] MONGO_URI is not configured yet. Set MONGO_URI in backend/.env or Vercel environment variables.');
+    return;
   }
+
+  if (!dbConnectPromise) {
+    dbStatus = 'connecting';
+    dbConnectPromise = mongoose
+      .connect(MONGO_URI, {
+        serverSelectionTimeoutMS: 8000,
+      })
+      .then((conn) => {
+        dbStatus = 'connected';
+        console.log('[DB] Connected to MongoDB Atlas successfully:', conn.connection.host);
+        return conn;
+      })
+      .catch((error) => {
+        dbStatus = 'error';
+        dbConnectPromise = null;
+        console.error('[DB] MongoDB Atlas connection failed:', error.message);
+      });
+  }
+
+  return dbConnectPromise;
 }
 
 // Helper for Mongoose errors
@@ -75,20 +89,26 @@ function handleMongooseError(res, error) {
 }
 
 // Guard middleware when MongoDB isn't connected
-function requireDB(req, res, next) {
+async function requireDB(req, res, next) {
+  if (mongoose.connection.readyState !== 1) {
+    await connectDB();
+  }
   if (mongoose.connection.readyState !== 1) {
     return res.status(503).json({
       success: false,
       dbStatus,
       message:
-        'Database is not connected. Add your MongoDB Atlas connection string to backend/.env and restart the server.',
+        'Database is not connected. Add your MongoDB Atlas connection string to backend/.env (local) or Vercel environment variables.',
     });
   }
   next();
 }
 
 // Health check
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
+  if (mongoose.connection.readyState !== 1) {
+    await connectDB();
+  }
   res.json({
     success: true,
     service: 'NUML Student Portal API',
@@ -231,8 +251,12 @@ app.delete('/api/courses/:id', requireDB, async (req, res) => {
   }
 });
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`[SERVER] Express API running on http://localhost:${PORT}`);
-  connectDB();
-});
+// Start server when run directly (Vercel imports the exported Express app)
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`[SERVER] Express API running on http://localhost:${PORT}`);
+    connectDB();
+  });
+}
+
+module.exports = app;
